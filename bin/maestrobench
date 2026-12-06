@@ -1,0 +1,680 @@
+#!/usr/bin/env node
+// Blinded side-by-side A/B prompt benchmark with deterministic + binary-rubric
+// grading on Claude Code (subscription, $0 API).
+//
+//   prompt-compare cases.json --a old.txt --b new.txt --out /tmp/compare.html
+//   prompt-compare cases.json --grade-only /tmp/prev.json --out /tmp/scored.html
+
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseArgs, promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const MAX_CONCURRENCY = 4;
+
+/** Deterministic pseudo-random flip per case (or seeded), so Left/Right is blinded. */
+export function flipForCase(caseId, seed) {
+  const digest = createHash('sha256').update(`${seed}:${caseId}`).digest();
+  return (digest[0] & 1) === 1;
+}
+
+export function wordCount(text) {
+  return String(text ?? '').trim().split(/\s+/).filter(Boolean).length;
+}
+
+export function escapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function targetText(output, target = 'body') {
+  if (!output || typeof output !== 'object') return String(output ?? '');
+  if (target === 'all') return JSON.stringify(output);
+  if (target === 'plan') return String(output.plan ?? '');
+  if (target === 'coach_note') return String(output.coach_note ?? '');
+  if (target === 'email') return `${output.subject ?? ''}\n${output.body ?? ''}`;
+  return String(output.body ?? '');
+}
+
+/** Deterministic code checks on one output. Returns [{ id, kind: 'code', pass, reason }]. */
+export function runDeterministicChecks(caseDef, output) {
+  const c = caseDef?.checks;
+  if (!c || !output || typeof output !== 'object') return [];
+  const out = [];
+
+  if (Array.isArray(c.expectedOrder)) {
+    const names = Array.isArray(output.people) ? output.people.map(p => String(p?.name ?? '').trim()) : [];
+    c.expectedOrder.forEach((expected, idx) => {
+      const got = names[idx] ?? '(none)';
+      const pass = got.toLowerCase().includes(expected.toLowerCase());
+      out.push({
+        id: `rank-${idx + 1}`,
+        kind: 'code',
+        pass,
+        reason: pass ? `#${idx + 1} is ${got}` : `expected #${idx + 1} ${expected}, got ${got}`,
+      });
+    });
+  }
+
+  if (typeof c.maxStepWords === 'number' && Array.isArray(output.people)) {
+    const over = output.people
+      .map(p => ({ name: p?.name ?? '?', words: wordCount(p?.step) }))
+      .filter(p => p.words > c.maxStepWords);
+    out.push({
+      id: `steps-under-${c.maxStepWords}w`,
+      kind: 'code',
+      pass: over.length === 0,
+      reason: over.length === 0
+        ? `all ${output.people.length} steps ≤ ${c.maxStepWords} words`
+        : over.map(p => `${p.name}: ${p.words}w`).join(', '),
+    });
+  }
+
+  if (Array.isArray(c.allowedActions)) {
+    const got = String(output.action ?? '');
+    const pass = c.allowedActions.includes(got);
+    out.push({
+      id: 'action',
+      kind: 'code',
+      pass,
+      reason: pass ? `action is ${got}` : `expected ${c.allowedActions.join('/')}, got ${got || '(none)'}`,
+    });
+  }
+
+  if (typeof c.maxWords === 'number' && output.body) {
+    const wc = wordCount(output.body);
+    const pass = wc <= c.maxWords;
+    out.push({
+      id: `body-under-${c.maxWords}w`,
+      kind: 'code',
+      pass,
+      reason: `${wc} words (max ${c.maxWords})`,
+    });
+  }
+
+  if (c.noEmDash && (output.body || output.subject)) {
+    const subj = /^re:/i.test(String(output.subject ?? '').trim()) ? '' : (output.subject ?? '');
+    const text = `${subj}\n${output.body ?? ''}`;
+    const bad = text.includes('—') ? 'em dash' : text.includes('–') ? 'en dash' : text.includes(' - ') ? 'spaced hyphen' : null;
+    out.push({
+      id: 'no-banned-dash',
+      kind: 'code',
+      pass: !bad,
+      reason: bad ? `contains ${bad}` : 'clean punctuation',
+    });
+  }
+
+  for (const rule of c.mustContain ?? []) {
+    const text = targetText(output, rule.target);
+    const pass = new RegExp(rule.pattern, 'i').test(text);
+    out.push({
+      id: rule.id,
+      kind: 'code',
+      pass,
+      reason: pass ? (rule.label ?? `matched /${rule.pattern}/`) : `missing ${rule.label ?? `/${rule.pattern}/`}`,
+    });
+  }
+
+  for (const rule of c.mustNotContain ?? []) {
+    const text = targetText(output, rule.target);
+    const match = text.match(new RegExp(rule.pattern, 'i'));
+    out.push({
+      id: rule.id,
+      kind: 'code',
+      pass: !match,
+      reason: match ? `found banned "${match[0]}"` : (rule.label ?? 'clean'),
+    });
+  }
+
+  return out;
+}
+
+/** Run one structured call through `claude -p` on Claude Code subscription (ANTHROPIC_API_KEY unset). */
+async function runClaude({ systemPrompt, userPrompt, schema, model }) {
+  const env = { ...process.env };
+  delete env.ANTHROPIC_API_KEY;
+  const args = [
+    '-p',
+    '--setting-sources', '',
+    '--tools', '',
+    '--system-prompt', systemPrompt,
+    '--output-format', 'json',
+    '--json-schema', JSON.stringify(schema),
+  ];
+  if (model) args.push('--model', model);
+  args.push(userPrompt);
+
+  const started = Date.now();
+  const { stdout } = await execFileAsync('claude', args, {
+    cwd: os.tmpdir(),
+    env,
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  const elapsedMs = Date.now() - started;
+  const data = JSON.parse(stdout);
+  const output = data.structured_output ?? (typeof data.result === 'string' ? JSON.parse(data.result) : data.result);
+  const usage = data.usage ?? {};
+  return {
+    output,
+    costUsd: Number(data.total_cost_usd ?? 0),
+    durationMs: Number(data.duration_api_ms ?? elapsedMs),
+    inputTokens: Number(usage.input_tokens ?? 0) + Number(usage.cache_creation_input_tokens ?? 0) + Number(usage.cache_read_input_tokens ?? 0),
+    outputTokens: Number(usage.output_tokens ?? 0),
+    model: Object.keys(data.modelUsage ?? {})[0] ?? model ?? 'claude',
+  };
+}
+
+/** Run one structured call through `agy -p` on Antigravity subscription (e.g. Gemini 4 Neon, $0 API). */
+async function runAgy({ systemPrompt, userPrompt, schema, model }) {
+  const combined = `Follow these instructions strictly as the system prompt, then answer the task below as structured JSON matching the schema. Do not call any tools.\n\n<system_instructions>\n${systemPrompt}\n</system_instructions>\n\n<task>\n${userPrompt}\n</task>`;
+  const args = [
+    '--disable-slash-commands',
+    '--output-format', 'json',
+    '--json-schema', JSON.stringify(schema),
+  ];
+  if (model) args.push('--model', model);
+  args.push(`-p=${combined}`);
+
+  const started = Date.now();
+  const { stdout } = await execFileAsync('agy', args, {
+    cwd: os.tmpdir(),
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  const elapsedMs = Date.now() - started;
+  const data = JSON.parse(stdout);
+  const output = data.structured_output ?? (typeof data.response === 'string' ? JSON.parse(data.response) : data.response);
+  const usage = data.usage ?? {};
+  return {
+    output,
+    costUsd: Number(data.total_cost_usd ?? 0),
+    durationMs: Math.round(Number(data.duration_seconds ?? (elapsedMs / 1000)) * 1000),
+    inputTokens: Number(usage.input_tokens ?? 0),
+    outputTokens: Number(usage.output_tokens ?? 0),
+    model: model ?? 'agy',
+  };
+}
+
+function runModel(opts) {
+  return opts.runner === 'agy' ? runAgy(opts) : runClaude(opts);
+}
+
+const RUBRIC_SCHEMA = {
+  type: 'object',
+  properties: {
+    results: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          pass: { type: 'boolean' },
+          reason: { type: 'string', description: 'One concise sentence citing exact evidence from the output.' },
+        },
+        required: ['id', 'pass', 'reason'],
+      },
+    },
+  },
+  required: ['results'],
+};
+
+/** Grade one output against binary rubric criteria via `claude -p` (subscription). */
+async function gradeRubric(caseDef, output, model) {
+  const rubric = caseDef?.rubric;
+  if (!Array.isArray(rubric) || rubric.length === 0) return { grades: [], costUsd: 0 };
+  const rubricText = rubric.map(r => `- ${r.id}: ${r.rule}`).join('\n');
+  const prompt = `Grade this assistant output strictly against each binary criterion below.
+A criterion passes ONLY if clearly satisfied with concrete evidence in the output. Never give benefit of the doubt.
+
+Case summary: ${caseDef.summary}
+
+Output to grade:
+${JSON.stringify(output, null, 2)}
+
+Criteria:
+${rubricText}
+
+Return one entry in \`results\` per criterion id, in order.`;
+
+  const res = await runClaude({
+    systemPrompt: 'You are a strict, objective benchmark grader. Judge each binary criterion strictly on explicit evidence in the output.',
+    userPrompt: prompt,
+    schema: RUBRIC_SCHEMA,
+    model,
+  });
+  const byId = new Map((res.output?.results ?? []).map(r => [r.id, r]));
+  const grades = rubric.map(r => {
+    const g = byId.get(r.id);
+    return {
+      id: r.id,
+      kind: 'rubric',
+      pass: Boolean(g?.pass),
+      reason: String(g?.reason ?? 'no verdict'),
+    };
+  });
+  return { grades, costUsd: res.costUsd };
+}
+
+/** Run async tasks with bounded concurrency. */
+async function mapPool(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+export function summarizeChecks(results, side) {
+  let pass = 0;
+  let total = 0;
+  for (const r of results) {
+    for (const g of r[side]?.grades ?? []) {
+      total++;
+      if (g.pass) pass++;
+    }
+  }
+  return { pass, total, pct: total ? Math.round((100 * pass) / total) : null };
+}
+
+export function renderGrades(grades) {
+  if (!Array.isArray(grades) || grades.length === 0) return '';
+  const passed = grades.filter(g => g.pass).length;
+  const rows = grades.map(g =>
+    `<li class="${g.pass ? 'g-pass' : 'g-fail'}"><span class="g-mark">${g.pass ? '✓' : '✗'}</span> <code>${escapeHtml(g.id)}</code> <span class="g-kind">${escapeHtml(g.kind)}</span> — ${escapeHtml(g.reason)}</li>`
+  ).join('');
+  return `<div class="grades"><div class="grades-head">Objective checks: ${passed}/${grades.length}</div><ul>${rows}</ul></div>`;
+}
+
+export function renderOutputCard(output, grades = []) {
+  const gradeBlock = renderGrades(grades);
+  if (!output || typeof output !== 'object') {
+    return `<pre>${escapeHtml(JSON.stringify(output, null, 2))}</pre>${gradeBlock}`;
+  }
+  if (Array.isArray(output.people)) {
+    const items = output.people.map((p, i) => {
+      const wc = wordCount(p.step);
+      const badge = wc > 25 ? `<span class="badge warn">${wc}w</span>` : `<span class="badge">${wc}w</span>`;
+      return `<li><strong>${i + 1}. ${escapeHtml(p.name ?? p.id)}</strong> ${badge}<div class="step">${escapeHtml(p.step)}</div></li>`;
+    }).join('');
+    const reason = output.reasoning ? `<div class="meta-block"><span class="label">Reasoning</span><p>${escapeHtml(output.reasoning)}</p></div>` : '';
+    return `${reason}<ol class="picks">${items || '<li>(none selected)</li>'}</ol>${gradeBlock}`;
+  }
+  const parts = [];
+  if (output.plan) {
+    parts.push(`<div class="meta-block"><span class="label">Plan</span><p>${escapeHtml(output.plan)}</p></div>`);
+  }
+  if (output.coach_note) {
+    parts.push(`<div class="meta-block"><span class="label">Coach note</span><p>${escapeHtml(output.coach_note)}</p></div>`);
+  }
+  const action = output.action ?? (output.body ? 'write' : 'hold');
+  if (output.body) {
+    const wc = wordCount(output.body);
+    const over = wc > 100;
+    const badge = `<span class="badge ${over ? 'warn' : ''}">${wc} words</span>`;
+    parts.push(`<div class="email">
+      <div class="email-head">
+        <span class="action">${escapeHtml(action)}</span>
+        ${output.to ? `<span class="to">To: ${escapeHtml(output.to)}</span>` : ''}
+        ${output.subject ? `<span class="subj">Subject: ${escapeHtml(output.subject)}</span>` : ''}
+        ${badge}
+      </div>
+      <div class="email-body">${escapeHtml(output.body)}</div>
+    </div>`);
+  } else {
+    parts.push(`<div class="meta-block"><span class="label">Action: ${escapeHtml(action)}</span><p>${escapeHtml(output.reason ?? '(no message written)')}</p></div>`);
+  }
+  return `${parts.join('\n')}${gradeBlock}`;
+}
+
+export function renderHtml(report) {
+  const { suiteName, methodology, seed, promptA, promptB, results } = report;
+  const sum = (side, key) => results.reduce((acc, r) => acc + (r[side][key] ?? 0), 0);
+  const avg = (side, key) => Math.round(sum(side, key) / Math.max(results.length, 1));
+  const modelA = results[0]?.a?.model ?? 'claude';
+  const modelB = results[0]?.b?.model ?? modelA;
+  const modelSummary = modelA === modelB ? modelA : `${modelA} vs. ${modelB}`;
+  const scoreA = summarizeChecks(results, 'a');
+  const scoreB = summarizeChecks(results, 'b');
+  const hasGrades = scoreA.total > 0 || scoreB.total > 0;
+  const fmtCost = (side) => {
+    const c = sum(side, 'costUsd');
+    return c > 0 ? `$${c.toFixed(2)}` : 'subscription';
+  };
+
+  const caseHtml = results.map((r, i) => {
+    const flipped = flipForCase(r.case.id, seed);
+    const leftSide = flipped ? 'b' : 'a';
+    const rightSide = flipped ? 'a' : 'b';
+    return `<section class="case" data-case="${escapeHtml(r.case.id)}" data-left="${leftSide}" data-right="${rightSide}">
+      <div class="case-head">
+        <span class="skill">${escapeHtml(r.case.skill)}</span>
+        <h2>${i + 1}. ${escapeHtml(r.case.title)}</h2>
+      </div>
+      <p class="situation">${escapeHtml(r.case.summary)}</p>
+      <details class="ctx"><summary>Input context</summary><pre>${escapeHtml(r.case.prompt)}</pre></details>
+      <div class="grid">
+        <div class="card" data-slot="left">
+          <div class="card-head"><span class="slot-title">Left</span><span class="reveal-tag" hidden></span></div>
+          ${renderOutputCard(r[leftSide].output, r[leftSide].grades)}
+        </div>
+        <div class="card" data-slot="right">
+          <div class="card-head"><span class="slot-title">Right</span><span class="reveal-tag" hidden></span></div>
+          ${renderOutputCard(r[rightSide].output, r[rightSide].grades)}
+        </div>
+      </div>
+      <div class="vote-bar">
+        <button type="button" data-vote="left">Left is better</button>
+        <button type="button" data-vote="tie">Tie</button>
+        <button type="button" data-vote="right">Right is better</button>
+        <input type="text" class="note" placeholder="Optional 1-line note…">
+      </div>
+    </section>`;
+  }).join('\n');
+
+  const metaJson = JSON.stringify({
+    aLabel: promptA.label,
+    bLabel: promptB.label,
+    scoreA,
+    scoreB,
+    cases: results.map(r => ({ id: r.case.id, title: r.case.title, skill: r.case.skill })),
+  });
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(suiteName)} — Blinded Prompt Compare</title>
+<style>
+  :root { --bg: #fafaf9; --card: #ffffff; --ink: #1c1917; --muted: #57534e; --line: #e7e5e4; --accent: #0f766e; --warn: #b91c1c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 28px 20px 80px; }
+  h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
+  .sub { margin: 0 0 20px; color: var(--muted); max-width: 760px; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-bottom: 14px; font-size: 14px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: #f5f5f4; }
+  tr:last-child td { border-bottom: 0; }
+  .num { font-variant-numeric: tabular-nums; }
+  .method { font-size: 13px; color: var(--muted); margin: 0 0 28px; max-width: 820px; }
+  .case { margin: 0 0 36px; padding-top: 24px; border-top: 1px solid var(--line); }
+  .case-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .case h2 { margin: 0; font-size: 19px; }
+  .skill { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; padding: 3px 8px; border-radius: 999px; background: #e7e5e4; color: #292524; font-weight: 600; }
+  .situation { margin: 6px 0 10px; color: var(--muted); }
+  details.ctx { margin: 0 0 14px; font-size: 13px; }
+  details.ctx summary { cursor: pointer; color: var(--muted); }
+  details.ctx pre { white-space: pre-wrap; background: #f5f5f4; padding: 12px; border-radius: 8px; max-height: 280px; overflow: auto; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .card.winner { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(15,118,110,0.16); }
+  .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .slot-title { font-weight: 600; font-size: 14px; }
+  .reveal-tag { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 6px; background: #f0fdfa; color: var(--accent); }
+  .meta-block { margin-bottom: 12px; }
+  .meta-block .label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 2px; }
+  .meta-block p { margin: 0; font-size: 13.5px; color: #292524; }
+  .email { background: #fafaf9; border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .email-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .action { font-weight: 600; text-transform: uppercase; color: var(--ink); }
+  .email-body { white-space: pre-wrap; font-size: 14px; line-height: 1.55; }
+  .picks { margin: 0; padding-left: 18px; }
+  .picks li { margin-bottom: 10px; }
+  .picks .step { color: #292524; font-size: 14px; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #e7e5e4; color: #292524; margin-left: auto; }
+  .badge.warn { background: #fee2e2; color: var(--warn); font-weight: 600; }
+  .grades { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; }
+  .grades-head { font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+  .grades ul { list-style: none; margin: 0; padding: 0; }
+  .grades li { margin-bottom: 4px; line-height: 1.4; }
+  .g-pass .g-mark { color: var(--accent); font-weight: 700; }
+  .g-fail .g-mark { color: var(--warn); font-weight: 700; }
+  .g-kind { font-size: 10.5px; text-transform: uppercase; color: var(--muted); }
+  .grades code { font-size: 11.5px; background: #f5f5f4; padding: 1px 4px; border-radius: 4px; }
+  .vote-bar { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  .vote-bar button { font: inherit; font-size: 13px; padding: 8px 14px; min-height: 38px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: pointer; }
+  .vote-bar button.selected { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .vote-bar .note { flex: 1; min-width: 220px; font: inherit; font-size: 13px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+  .footer { margin-top: 36px; padding: 20px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  .footer button { font: inherit; font-weight: 600; padding: 10px 18px; min-height: 44px; border: 0; border-radius: 8px; background: var(--ink); color: #fff; cursor: pointer; margin-right: 10px; }
+  .verdict { margin-top: 14px; white-space: pre-wrap; font: 13px/1.5 ui-monospace, monospace; background: #f5f5f4; padding: 14px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>${escapeHtml(suiteName)}</h1>
+  <p class="sub">Blinded side-by-side comparison (${results.length} frozen cases, ${escapeHtml(modelSummary)}). Left and Right flip randomly per case until you click Reveal.</p>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Prompt size</th>
+        <th>List-price cost (${results.length} cases)</th>
+        <th>Avg latency</th>
+        ${hasGrades ? '<th>Objective checks</th>' : ''}
+        <th>Blinded wins</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td id="row-a-label">Variant 1 (blinded)</td>
+        <td class="num">${promptA.words.toLocaleString()} words (${promptA.chars.toLocaleString()} chars)</td>
+        <td class="num">${fmtCost('a')}</td>
+        <td class="num">${(avg('a', 'durationMs') / 1000).toFixed(1)}s</td>
+        ${hasGrades ? `<td class="num" id="row-a-checks">${scoreA.pass} / ${scoreA.total} (${scoreA.pct}%)</td>` : ''}
+        <td class="num" id="row-a-wins">—</td>
+      </tr>
+      <tr>
+        <td id="row-b-label">Variant 2 (blinded)</td>
+        <td class="num">${promptB.words.toLocaleString()} words (${promptB.chars.toLocaleString()} chars)</td>
+        <td class="num">${fmtCost('b')}</td>
+        <td class="num">${(avg('b', 'durationMs') / 1000).toFixed(1)}s</td>
+        ${hasGrades ? `<td class="num" id="row-b-checks">${scoreB.pass} / ${scoreB.total} (${scoreB.pct}%)</td>` : ''}
+        <td class="num" id="row-b-wins">—</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p class="method"><strong>Methodology:</strong> ${escapeHtml(methodology)}</p>
+
+  ${caseHtml}
+
+  <div class="footer">
+    <button type="button" id="reveal-btn">Reveal variants &amp; tally</button>
+    <button type="button" id="copy-btn" hidden>Copy sign-off summary</button>
+    <pre class="verdict" id="verdict" hidden></pre>
+  </div>
+</main>
+<script>
+const META = ${metaJson};
+const votes = {};
+let revealed = false;
+
+document.querySelectorAll('.case').forEach(sec => {
+  const id = sec.dataset.case;
+  sec.querySelectorAll('button[data-vote]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      votes[id] = btn.dataset.vote;
+      sec.querySelectorAll('button[data-vote]').forEach(b => b.classList.toggle('selected', b === btn));
+      sec.querySelectorAll('.card').forEach(c => c.classList.toggle('winner', c.dataset.slot === votes[id]));
+      if (revealed) updateVerdict();
+    });
+  });
+  sec.querySelector('.note').addEventListener('input', () => { if (revealed) updateVerdict(); });
+});
+
+function updateVerdict() {
+  let aWins = 0, bWins = 0, ties = 0, unvoted = 0;
+  const lines = [];
+  document.querySelectorAll('.case').forEach((sec, i) => {
+    const id = sec.dataset.case;
+    const info = META.cases[i];
+    const v = votes[id];
+    const left = sec.dataset.left, right = sec.dataset.right;
+    const note = sec.querySelector('.note').value.trim();
+    sec.querySelectorAll('.card').forEach(c => {
+      const side = c.dataset.slot === 'left' ? left : right;
+      const tag = c.querySelector('.reveal-tag');
+      tag.textContent = side === 'a' ? META.aLabel : META.bLabel;
+      tag.hidden = false;
+    });
+    let winner = 'unvoted';
+    if (!v) unvoted++;
+    else if (v === 'tie') { ties++; winner = 'Tie'; }
+    else {
+      const side = v === 'left' ? left : right;
+      if (side === 'a') { aWins++; winner = META.aLabel; }
+      else { bWins++; winner = META.bLabel; }
+    }
+    lines.push((i + 1) + '. [' + info.skill + '] ' + info.title + ': ' + winner + (note ? ' — ' + note : ''));
+  });
+  document.getElementById('row-a-label').textContent = META.aLabel;
+  document.getElementById('row-b-label').textContent = META.bLabel;
+  document.getElementById('row-a-wins').textContent = aWins + ' / ' + META.cases.length + (ties ? ' (' + ties + ' ties)' : '');
+  document.getElementById('row-b-wins').textContent = bWins + ' / ' + META.cases.length + (ties ? ' (' + ties + ' ties)' : '');
+  const obj = META.scoreA.total ? ' | Objective checks: ' + META.bLabel + ' ' + META.scoreB.pass + '/' + META.scoreB.total + ', ' + META.aLabel + ' ' + META.scoreA.pass + '/' + META.scoreA.total : '';
+  const summary = META.bLabel + ': ' + bWins + ' wins | ' + META.aLabel + ': ' + aWins + ' wins | Ties: ' + ties + (unvoted ? ' | Unvoted: ' + unvoted : '') + obj + '\\n\\n' + lines.join('\\n');
+  const box = document.getElementById('verdict');
+  box.textContent = summary;
+  box.hidden = false;
+  document.getElementById('copy-btn').hidden = false;
+}
+
+document.getElementById('reveal-btn').addEventListener('click', () => {
+  revealed = true;
+  updateVerdict();
+});
+document.getElementById('copy-btn').addEventListener('click', async () => {
+  const btn = document.getElementById('copy-btn');
+  await navigator.clipboard.writeText(document.getElementById('verdict').textContent);
+  btn.textContent = 'Copied';
+  setTimeout(() => { btn.textContent = 'Copy sign-off summary'; }, 1500);
+});
+</script>
+</body>
+</html>`;
+}
+
+async function gradeReport(report, suiteCases, graderModel) {
+  const caseMap = new Map(suiteCases.map(c => [c.id, c]));
+  const tasks = [];
+  for (const r of report.results) {
+    const def = caseMap.get(r.case.id) ?? r.case;
+    for (const side of ['a', 'b']) {
+      tasks.push({ r, def, side });
+    }
+  }
+  await mapPool(tasks, MAX_CONCURRENCY, async ({ r, def, side }) => {
+    const codeGrades = runDeterministicChecks(def, r[side].output);
+    const { grades: rubricGrades, costUsd } = await gradeRubric(def, r[side].output, graderModel);
+    r[side].grades = [...codeGrades, ...rubricGrades];
+    r[side].gradeCostUsd = costUsd;
+    const passed = r[side].grades.filter(g => g.pass).length;
+    console.error(`  graded: ${def.id} [${side}] ${passed}/${r[side].grades.length}`);
+  });
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      a: { type: 'string' },
+      b: { type: 'string' },
+      'a-label': { type: 'string', default: 'Baseline' },
+      'b-label': { type: 'string', default: 'Candidate' },
+      out: { type: 'string', default: path.join(os.tmpdir(), 'prompt-compare.html') },
+      json: { type: 'string' },
+      model: { type: 'string' },
+      'a-model': { type: 'string' },
+      'b-model': { type: 'string' },
+      runner: { type: 'string', default: 'claude' },
+      'a-runner': { type: 'string' },
+      'b-runner': { type: 'string' },
+      'grader-model': { type: 'string' },
+      'grade-only': { type: 'string' },
+      seed: { type: 'string', default: String(Date.now()) },
+    },
+  });
+
+  if (!positionals[0] || (!values['grade-only'] && (!values.a || !values.b))) {
+    console.error('Usage: prompt-compare <cases.json> --a <baseline.txt> --b <candidate.txt> [--a-runner claude|agy] [--b-runner claude|agy] [--a-model ...] [--b-model ...] [--out /tmp/compare.html]\n       prompt-compare <cases.json> --grade-only <prev.json> [--out /tmp/scored.html]');
+    process.exit(2);
+  }
+
+  const suite = JSON.parse(readFileSync(positionals[0], 'utf8'));
+  let report;
+
+  if (values['grade-only']) {
+    report = JSON.parse(readFileSync(values['grade-only'], 'utf8'));
+    if (values.seed) report.seed = values.seed;
+  } else {
+    const textA = readFileSync(values.a, 'utf8');
+    const textB = readFileSync(values.b, 'utf8');
+    const suffix = suite.systemSuffix ? `\n\n${suite.systemSuffix}` : '';
+    const runnerA = values['a-runner'] ?? values.runner;
+    const runnerB = values['b-runner'] ?? values.runner;
+    const modelA = values['a-model'] ?? values.model;
+    const modelB = values['b-model'] ?? values.model;
+
+    const jobs = [];
+    for (const c of suite.cases) {
+      jobs.push({ case: c, side: 'a', system: `${textA}${suffix}`, runner: runnerA, model: modelA });
+      jobs.push({ case: c, side: 'b', system: `${textB}${suffix}`, runner: runnerB, model: modelB });
+    }
+
+    console.error(`Running ${suite.cases.length} cases × 2 variants (${jobs.length} calls: A=${runnerA}/${modelA ?? 'default'}, B=${runnerB}/${modelB ?? 'default'})…`);
+    const ran = await mapPool(jobs, MAX_CONCURRENCY, async (job) => {
+      const res = await runModel({
+        runner: job.runner,
+        systemPrompt: job.system,
+        userPrompt: job.case.prompt,
+        schema: job.case.schema,
+        model: job.model,
+      });
+      console.error(`  done: ${job.case.id} [${job.side}] (${(res.durationMs / 1000).toFixed(1)}s${res.costUsd ? `, ~$${res.costUsd.toFixed(2)}` : ''})`);
+      return { ...job, res };
+    });
+
+    const byId = new Map();
+    for (const item of ran) {
+      if (!byId.has(item.case.id)) byId.set(item.case.id, { case: item.case });
+      byId.get(item.case.id)[item.side] = item.res;
+    }
+
+    report = {
+      suiteName: suite.name ?? 'Prompt Compare',
+      methodology: suite.methodology ?? 'Same frozen inputs run through both prompts; Left/Right randomly flipped per case for blinded human review.',
+      seed: values.seed,
+      promptA: { label: values['a-label'], path: values.a, chars: textA.length, words: wordCount(textA) },
+      promptB: { label: values['b-label'], path: values.b, chars: textB.length, words: wordCount(textB) },
+      results: suite.cases.map(c => byId.get(c.id)),
+    };
+  }
+
+  const hasAnyChecks = suite.cases.some(c => c.checks || (c.rubric && c.rubric.length > 0));
+  if (hasAnyChecks) {
+    console.error('Grading deterministic checks + binary rubrics…');
+    await gradeReport(report, suite.cases, values['grader-model'] ?? values.model);
+  }
+
+  writeFileSync(values.out, renderHtml(report));
+  if (values.json) writeFileSync(values.json, JSON.stringify(report, null, 2));
+  console.log(values.out);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((err) => { console.error(err); process.exit(1); });
+}

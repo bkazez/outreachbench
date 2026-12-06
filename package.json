@@ -1,0 +1,13 @@
+{
+  "name": "maestrobench",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Deterministic checks, binary-rubric grader, and blinded side-by-side HTML comparator for MaestroBench.",
+  "bin": {
+    "maestrobench": "./bin/maestrobench"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "license": "MIT"
+}

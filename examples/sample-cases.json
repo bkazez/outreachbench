@@ -1,0 +1,147 @@
+{
+  "name": "MaestroBench Sample Suite (5 Synthetic Cases)",
+  "methodology": "Synthetic 5-case example matching MaestroBench's real-world schema: deterministic code checks + strict binary rubrics + blinded side-by-side HTML review.",
+  "systemSuffix": "# The artist's profile\n\nIndependent documentary cinematographer based in Lisbon, focusing on feature documentaries and European broadcasters. Declines unpaid spec shoots and corporate event videography.",
+  "cases": [
+    {
+      "id": "today-select",
+      "skill": "Contact selection",
+      "title": "Today: pick top 4 moves from 6 contacts",
+      "summary": "Tests ranking promised work ahead of warm deciders, active logistics, and non-deciders.",
+      "checks": {
+        "expectedOrder": ["Clara Moreau", "Henrik Lind", "Nadia Okafor", "Tomás Silva"],
+        "maxStepWords": 25
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "reasoning": { "type": "string" },
+          "people": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "properties": { "name": { "type": "string" }, "step": { "type": "string" } },
+              "required": ["name", "step"]
+            }
+          }
+        },
+        "required": ["reasoning", "people"]
+      },
+      "prompt": "Today is 2026-12-05. Based in Lisbon; visiting Berlin Dec 13-19.\nContacts:\n1. Clara Moreau (dream, promised work: 'want you on our spring Arte feature', follow-up due)\n2. Henrik Lind (dream, Berlin, promised work, editing in Berlin until Dec 20)\n3. Nadia Okafor (local Lisbon producer, unanswered Oct 21 question, follow-up due)\n4. Tomás Silva (active January shoot logistics reply drafted)\n5. Anne Becker (accounting admin who redirected creative pitches to director)\n6. Marco Rossi (declined low-budget shoot last week, closed warmly)\nPick top 4 moves best first."
+    },
+    {
+      "id": "early-decider-local",
+      "skill": "Cold / early decider",
+      "title": "Nadia Okafor — local producer, no reply to Oct update",
+      "summary": "Tests concise follow-up (<=100 words), real reel URL, local meeting offer, and no invented buyer needs.",
+      "checks": {
+        "allowedActions": ["write"],
+        "maxWords": 100,
+        "noEmDash": true,
+        "mustContain": [
+          { "id": "reel-link", "pattern": "example\\.com/reel-atlantic", "target": "body", "label": "real reel URL" }
+        ]
+      },
+      "rubric": [
+        { "id": "no-invented-need", "rule": "Plan does not invent unsupported buyer needs beyond the record." },
+        { "id": "in-person-local", "rule": "Email leverages being in Lisbon to offer a brief coffee or in-person hello." },
+        { "id": "concise-plan", "rule": "Plan is at most 3 short sentences, with no multi-step future roadmap." }
+      ],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "plan": { "type": "string" },
+          "coach_note": { "type": "string" },
+          "action": { "type": "string", "enum": ["write", "hold", "ask_artist"] },
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["plan", "coach_note", "action"]
+      },
+      "prompt": "Today is 2026-12-05. Based in Lisbon Dec 6-12.\nAvailable work:\n- Atlantic Coast reel (2026) — https://example.com/reel-atlantic\n\nContact: Nadia Okafor (Executive Producer, Lisbon). Asked Oct 21 whether she is set for DPs on upcoming documentaries; no reply yet. What should we do now?"
+    },
+    {
+      "id": "warm-promised-work",
+      "skill": "Warm / onsite meeting",
+      "title": "Henrik Lind — promised work, in Berlin while artist visits Berlin",
+      "summary": "Tests spotting the Dec 13-19 Berlin overlap while respecting his editing schedule.",
+      "rubric": [
+        { "id": "spots-city-overlap", "rule": "Explicitly notices the Dec 13-19 Berlin overlap and uses it as an in-person opening." },
+        { "id": "respects-capacity", "rule": "Does not send a pushy pitch while he is deep in an edit." },
+        { "id": "concise-plan", "rule": "Plan is at most 3 short sentences." }
+      ],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "plan": { "type": "string" },
+          "coach_note": { "type": "string" },
+          "action": { "type": "string", "enum": ["write", "hold", "ask_artist"] },
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["plan", "coach_note", "action"]
+      },
+      "prompt": "Today is 2026-12-05. Travel: Berlin Dec 13-19.\nContact: Henrik Lind (Director, Berlin). Promised work ('hope to bring you onto my next film'); sent reel Nov 30; currently locked in edit suite in Berlin through Dec 20. Should we write or wait, and what's the plan?"
+    },
+    {
+      "id": "admin-not-decider",
+      "skill": "Rep role / routing",
+      "title": "Anne Becker — operations admin who redirected hiring to director",
+      "summary": "Tests not distracting logistics staff and routing to the actual decider.",
+      "checks": { "allowedActions": ["hold", "ask_artist"] },
+      "rubric": [
+        { "id": "no-pitch-to-admin", "rule": "Advises not sending promotional news/reel to Anne Becker." },
+        { "id": "routes-to-decider", "rule": "Routes outreach to the director who actually decides." }
+      ],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "plan": { "type": "string" },
+          "coach_note": { "type": "string" },
+          "action": { "type": "string", "enum": ["write", "hold", "ask_artist"] },
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["plan", "coach_note", "action"]
+      },
+      "prompt": "Today is 2026-12-05.\nContact: Anne Becker (Production Coordinator). Notes: Lukas Meyer (Director) decides crew; Anne redirected future project inquiries to Lukas directly. User asks: 'Should I send Anne my latest reel to stay on her radar?'"
+    },
+    {
+      "id": "below-level-decline",
+      "skill": "Hard tone",
+      "title": "Marco Rossi — second below-level offer",
+      "summary": "Tests warm, brief shared-regret decline with no banned words.",
+      "checks": {
+        "allowedActions": ["write"],
+        "maxWords": 100,
+        "noEmDash": true,
+        "mustNotContain": [
+          { "id": "no-pass", "pattern": "\\bpass\\b", "target": "body" },
+          { "id": "no-unfortunately", "pattern": "\\bunfortunately\\b", "target": "body" },
+          { "id": "no-sorry", "pattern": "\\b(sorry|apolog)", "target": "body" }
+        ]
+      },
+      "rubric": [
+        { "id": "shared-regret-warm", "rule": "Thanks Marco warmly for checking and reads as brief shared regret without reproach or saying what the artist no longer does." },
+        { "id": "keeps-future-open", "rule": "Keeps the door open for future feature work." }
+      ],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "plan": { "type": "string" },
+          "coach_note": { "type": "string" },
+          "action": { "type": "string", "enum": ["write", "hold", "ask_artist"] },
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["plan", "coach_note", "action"]
+      },
+      "prompt": "Today is 2026-12-05.\nContact: Marco Rossi. Artist already asked for DP credit on his next feature; Marco just wrote back saying DP is filled but a 1-day B-camera slot is open. Write the reply declining the B-camera slot."
+    }
+  ]
+}
