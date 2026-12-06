@@ -62,6 +62,30 @@ export function runDeterministicChecks(caseDef, output) {
     });
   }
 
+  if (Array.isArray(c.mustInclude)) {
+    const names = Array.isArray(output.people) ? output.people.map(p => String(p?.name ?? '').trim().toLowerCase()) : [];
+    const missing = c.mustInclude.filter(exp => !names.some(n => n.includes(exp.toLowerCase())));
+    out.push({
+      id: 'includes-targets',
+      kind: 'code',
+      pass: missing.length === 0,
+      reason: missing.length === 0
+        ? `included all ${c.mustInclude.length} target contacts`
+        : `missing: ${missing.join(', ')}`,
+    });
+  }
+
+  if (Array.isArray(c.mustExclude)) {
+    const names = Array.isArray(output.people) ? output.people.map(p => String(p?.name ?? '').trim().toLowerCase()) : [];
+    const bad = c.mustExclude.filter(exp => names.some(n => n.includes(exp.toLowerCase())));
+    out.push({
+      id: 'excludes-closed',
+      kind: 'code',
+      pass: bad.length === 0,
+      reason: bad.length === 0 ? 'excluded closed/parked contacts' : `should not include: ${bad.join(', ')}`,
+    });
+  }
+
   if (typeof c.maxStepWords === 'number' && Array.isArray(output.people)) {
     const over = output.people
       .map(p => ({ name: p?.name ?? '?', words: wordCount(p?.step) }))

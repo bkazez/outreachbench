@@ -27,6 +27,13 @@ test('runDeterministicChecks scores Today order and draft constraints', () => {
   assert.equal(orderChecks.find(g => g.id === 'rank-2').pass, false);
   assert.equal(orderChecks.find(g => g.id === 'steps-under-25w').pass, true);
 
+  const setChecks = runDeterministicChecks(
+    { checks: { mustInclude: ['Jonny Cohen', 'Harry Bicket'], mustExclude: ['Orlando Jones'] } },
+    { people: [{ name: 'Harry Bicket', step: 'Meet.' }, { name: 'Jonny Cohen', step: 'Write.' }] },
+  );
+  assert.equal(setChecks.find(g => g.id === 'includes-targets').pass, true);
+  assert.equal(setChecks.find(g => g.id === 'excludes-closed').pass, true);
+
   const draftChecks = runDeterministicChecks(
     {
       checks: {
