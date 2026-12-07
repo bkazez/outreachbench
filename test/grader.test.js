@@ -102,13 +102,11 @@ test('runOllama sends structured schema and reports $0 cost', async () => {
     req.on('data', (chunk) => { raw += chunk; });
     req.on('end', () => {
       seenBody = JSON.parse(raw);
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        message: { content: JSON.stringify({ action: 'write', body: 'Hi' }) },
-        prompt_eval_count: 120,
-        eval_count: 15,
-        load_duration: 50_000_000,
-      }));
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      res.end(
+        JSON.stringify({ message: { content: '{"action":"write",' }, done: false }) + '\n' +
+        JSON.stringify({ message: { content: '"body":"Hi"}' }, done: true, prompt_eval_count: 120, eval_count: 15, load_duration: 50_000_000 }) + '\n'
+      );
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

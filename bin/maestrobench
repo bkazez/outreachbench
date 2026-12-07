@@ -259,7 +259,7 @@ async function preloadOllamaModel(model, baseUrl) {
   });
 }
 
-/** Run one structured call through a local Ollama server ($0, native JSON schema with prompt fallback for MLX). */
+/** Run one structured call through a local Ollama server ($0, streaming NDJSON so slow dense models never hit fetch headersTimeout). */
 export async function runOllama({ systemPrompt, userPrompt, schema, model, baseUrl }) {
   if (!model) throw new Error('ollama runner requires a model name (--model / --a-model / --b-model)');
   const endpoint = `${ollamaBaseUrl(baseUrl)}/api/chat`;
@@ -272,7 +272,7 @@ export async function runOllama({ systemPrompt, userPrompt, schema, model, baseU
   let started = Date.now();
   let res = await post({
     model,
-    stream: false,
+    stream: true,
     format: schema,
     keep_alive: '10m',
     options: { num_ctx: 32768 },
@@ -286,7 +286,7 @@ export async function runOllama({ systemPrompt, userPrompt, schema, model, baseU
     started = Date.now();
     res = await post({
       model,
-      stream: false,
+      stream: true,
       keep_alive: '10m',
       options: { num_ctx: 32768 },
       messages: [
@@ -298,16 +298,25 @@ export async function runOllama({ systemPrompt, userPrompt, schema, model, baseU
   if (!res.ok) {
     throw new Error(`ollama /api/chat failed (${res.status}): ${await res.text()}`);
   }
-  const data = await res.json();
+  const rawText = await res.text();
+  let content = '';
+  let lastChunk = {};
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const chunk = JSON.parse(trimmed);
+    if (chunk?.message?.content) content += chunk.message.content;
+    lastChunk = chunk;
+  }
   const elapsedMs = Date.now() - started;
-  const output = parseStructuredJson(data?.message?.content ?? '');
+  const output = parseStructuredJson(content);
   return {
     output,
     costUsd: 0,
     durationMs: elapsedMs,
-    loadMs: Math.round(Number(data.load_duration ?? 0) / 1e6),
-    inputTokens: Number(data.prompt_eval_count ?? 0),
-    outputTokens: Number(data.eval_count ?? 0),
+    loadMs: Math.round(Number(lastChunk.load_duration ?? 0) / 1e6),
+    inputTokens: Number(lastChunk.prompt_eval_count ?? 0),
+    outputTokens: Number(lastChunk.eval_count ?? 0),
     model,
   };
 }
