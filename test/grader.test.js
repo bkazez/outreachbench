@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { flipForCase, renderHtml, renderOutputCard, runDeterministicChecks, summarizeChecks, wordCount } from '../bin/maestrobench';
+import http from 'node:http';
+import { flipForCase, parseStructuredJson, renderHtml, renderOutputCard, runDeterministicChecks, runOllama, summarizeChecks, wordCount } from '../bin/maestrobench';
 
 test('wordCount counts words across newlines', () => {
   assert.equal(wordCount('Hello world\n\nSecond line.'), 4);
@@ -87,4 +88,47 @@ test('renderHtml blinds variant labels and summarizes objective checks', () => {
   assert.match(html, /Variant 1 \(blinded\)/);
   assert.match(html, /Objective checks/);
   assert.match(html, /1 \/ 1 \(100%\)/);
+});
+
+test('parseStructuredJson handles fenced JSON and falls back cleanly on invalid JSON', () => {
+  assert.deepEqual(parseStructuredJson('```json\n{"action":"write"}\n```'), { action: 'write' });
+  assert.deepEqual(parseStructuredJson('not json'), { _raw: 'not json' });
+});
+
+test('runOllama sends structured schema and reports $0 cost', async () => {
+  let seenBody = null;
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      seenBody = JSON.parse(raw);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        message: { content: JSON.stringify({ action: 'write', body: 'Hi' }) },
+        prompt_eval_count: 120,
+        eval_count: 15,
+        load_duration: 50_000_000,
+      }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const res = await runOllama({
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+      schema: { type: 'object' },
+      model: 'gemma4:26b-mlx',
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    assert.equal(seenBody.model, 'gemma4:26b-mlx');
+    assert.equal(seenBody.options.num_ctx, 32768);
+    assert.deepEqual(seenBody.format, { type: 'object' });
+    assert.deepEqual(res.output, { action: 'write', body: 'Hi' });
+    assert.equal(res.costUsd, 0);
+    assert.equal(res.inputTokens, 120);
+    assert.equal(res.outputTokens, 15);
+  } finally {
+    server.close();
+  }
 });

@@ -224,8 +224,72 @@ async function runAgy({ systemPrompt, userPrompt, schema, model }) {
   };
 }
 
+export function parseStructuredJson(text) {
+  const cleaned = String(text ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    return { _raw: String(text ?? '') };
+  }
+}
+
+function ollamaBaseUrl(override) {
+  const raw = override ?? process.env.OLLAMA_HOST ?? 'http://127.0.0.1:11434';
+  return (/^https?:\/\//i.test(raw) ? raw : `http://${raw}`).replace(/\/+$/, '');
+}
+
+async function preloadOllamaModel(model, baseUrl) {
+  await fetch(`${ollamaBaseUrl(baseUrl)}/api/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, messages: [], keep_alive: '10m', options: { num_ctx: 32768 } }),
+  });
+}
+
+/** Run one structured call through a local Ollama server ($0, native JSON schema). */
+export async function runOllama({ systemPrompt, userPrompt, schema, model, baseUrl }) {
+  if (!model) throw new Error('ollama runner requires a model name (--model / --a-model / --b-model)');
+  const started = Date.now();
+  const res = await fetch(`${ollamaBaseUrl(baseUrl)}/api/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      stream: false,
+      format: schema,
+      keep_alive: '10m',
+      options: { num_ctx: 32768 },
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`ollama /api/chat failed (${res.status}): ${await res.text()}`);
+  }
+  const data = await res.json();
+  const elapsedMs = Date.now() - started;
+  const output = parseStructuredJson(data?.message?.content ?? '');
+  return {
+    output,
+    costUsd: 0,
+    durationMs: elapsedMs,
+    loadMs: Math.round(Number(data.load_duration ?? 0) / 1e6),
+    inputTokens: Number(data.prompt_eval_count ?? 0),
+    outputTokens: Number(data.eval_count ?? 0),
+    model,
+  };
+}
+
 function runModel(opts) {
-  return opts.runner === 'agy' ? runAgy(opts) : runClaude(opts);
+  if (opts.runner === 'agy') return runAgy(opts);
+  if (opts.runner === 'ollama') return runOllama(opts);
+  return runClaude(opts);
 }
 
 const RUBRIC_SCHEMA = {
@@ -627,6 +691,7 @@ async function main() {
       runner: { type: 'string', default: 'claude' },
       'a-runner': { type: 'string' },
       'b-runner': { type: 'string' },
+      concurrency: { type: 'string' },
       'grader-model': { type: 'string' },
       'grade-only': { type: 'string' },
       seed: { type: 'string', default: String(Date.now()) },
@@ -634,7 +699,7 @@ async function main() {
   });
 
   if (!positionals[0] || (!values['grade-only'] && (!values.a || !values.b))) {
-    console.error('Usage: prompt-compare <cases.json> --a <baseline.txt> --b <candidate.txt> [--a-runner claude|agy] [--b-runner claude|agy] [--a-model ...] [--b-model ...] [--out /tmp/compare.html]\n       prompt-compare <cases.json> --grade-only <prev.json> [--out /tmp/scored.html]');
+    console.error('Usage: prompt-compare <cases.json> --a <baseline.txt> --b <candidate.txt> [--a-runner claude|agy|ollama] [--b-runner claude|agy|ollama] [--a-model ...] [--b-model ...] [--concurrency N] [--out /tmp/compare.html]\n       prompt-compare <cases.json> --grade-only <prev.json> [--out /tmp/scored.html]');
     process.exit(2);
   }
 
@@ -653,14 +718,28 @@ async function main() {
     const modelA = values['a-model'] ?? values.model;
     const modelB = values['b-model'] ?? values.model;
 
+    const hasLocal = runnerA === 'ollama' || runnerB === 'ollama';
+    const concurrency = values.concurrency ? Math.max(1, Number(values.concurrency)) : (hasLocal ? 1 : MAX_CONCURRENCY);
+
     const jobs = [];
-    for (const c of suite.cases) {
-      jobs.push({ case: c, side: 'a', system: `${textA}${suffix}`, runner: runnerA, model: modelA });
-      jobs.push({ case: c, side: 'b', system: `${textB}${suffix}`, runner: runnerB, model: modelB });
+    if (concurrency === 1) {
+      for (const c of suite.cases) jobs.push({ case: c, side: 'a', system: `${textA}${suffix}`, runner: runnerA, model: modelA });
+      for (const c of suite.cases) jobs.push({ case: c, side: 'b', system: `${textB}${suffix}`, runner: runnerB, model: modelB });
+    } else {
+      for (const c of suite.cases) {
+        jobs.push({ case: c, side: 'a', system: `${textA}${suffix}`, runner: runnerA, model: modelA });
+        jobs.push({ case: c, side: 'b', system: `${textB}${suffix}`, runner: runnerB, model: modelB });
+      }
     }
 
-    console.error(`Running ${suite.cases.length} cases × 2 variants (${jobs.length} calls: A=${runnerA}/${modelA ?? 'default'}, B=${runnerB}/${modelB ?? 'default'})…`);
-    const ran = await mapPool(jobs, MAX_CONCURRENCY, async (job) => {
+    let lastPreloaded = null;
+    console.error(`Running ${suite.cases.length} cases × 2 variants (${jobs.length} calls, concurrency=${concurrency}: A=${runnerA}/${modelA ?? 'default'}, B=${runnerB}/${modelB ?? 'default'})…`);
+    const ran = await mapPool(jobs, concurrency, async (job) => {
+      if (job.runner === 'ollama' && concurrency === 1 && job.model && job.model !== lastPreloaded) {
+        console.error(`  preloading ollama model ${job.model}…`);
+        await preloadOllamaModel(job.model);
+        lastPreloaded = job.model;
+      }
       const res = await runModel({
         runner: job.runner,
         systemPrompt: job.system,
