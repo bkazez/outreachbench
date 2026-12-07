@@ -233,6 +233,15 @@ export function parseStructuredJson(text) {
   try {
     return JSON.parse(cleaned);
   } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      } catch {
+        // fall through to raw wrapper
+      }
+    }
     return { _raw: String(text ?? '') };
   }
 }
@@ -250,25 +259,42 @@ async function preloadOllamaModel(model, baseUrl) {
   });
 }
 
-/** Run one structured call through a local Ollama server ($0, native JSON schema). */
+/** Run one structured call through a local Ollama server ($0, native JSON schema with prompt fallback for MLX). */
 export async function runOllama({ systemPrompt, userPrompt, schema, model, baseUrl }) {
   if (!model) throw new Error('ollama runner requires a model name (--model / --a-model / --b-model)');
-  const started = Date.now();
-  const res = await fetch(`${ollamaBaseUrl(baseUrl)}/api/chat`, {
+  const endpoint = `${ollamaBaseUrl(baseUrl)}/api/chat`;
+  const post = (body) => fetch(endpoint, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
+    body: JSON.stringify(body),
+  });
+
+  let started = Date.now();
+  let res = await post({
+    model,
+    stream: false,
+    format: schema,
+    keep_alive: '10m',
+    options: { num_ctx: 32768 },
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  });
+  if (res.status === 501) {
+    // MLX backends in Ollama return 501 for grammar-constrained `format`; request raw JSON via prompt instead.
+    started = Date.now();
+    res = await post({
       model,
       stream: false,
-      format: schema,
       keep_alive: '10m',
       options: { num_ctx: 32768 },
       messages: [
-        { role: 'system', content: systemPrompt },
+        { role: 'system', content: `${systemPrompt}\n\nReturn ONLY a single valid JSON object matching this JSON schema, with no markdown fences or extra commentary:\n${JSON.stringify(schema)}` },
         { role: 'user', content: userPrompt },
       ],
-    }),
-  });
+    });
+  }
   if (!res.ok) {
     throw new Error(`ollama /api/chat failed (${res.status}): ${await res.text()}`);
   }

@@ -132,3 +132,43 @@ test('runOllama sends structured schema and reports $0 cost', async () => {
     server.close();
   }
 });
+
+test('runOllama falls back to prompt-instructed JSON on 501 (MLX models)', async () => {
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const body = JSON.parse(raw);
+      bodies.push(body);
+      if (body.format) {
+        res.writeHead(501, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'structured output is unavailable' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        message: { content: 'Here is the JSON:\n{"action":"skip","body":""}' },
+        prompt_eval_count: 80,
+        eval_count: 10,
+      }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const res = await runOllama({
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+      schema: { type: 'object' },
+      model: 'gemma4:26b-mlx',
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[1].format, undefined);
+    assert.match(bodies[1].messages[0].content, /JSON schema/);
+    assert.deepEqual(res.output, { action: 'skip', body: '' });
+  } finally {
+    server.close();
+  }
+});
